@@ -2,9 +2,8 @@ package prometheus
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -16,7 +15,6 @@ import (
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	"k8s.io/client-go/rest"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -26,8 +24,10 @@ const (
 	DefaultMetricLookback = 1 * time.Hour
 	// ServiceAccountTokenPath is the path to the in-cluster service account token
 	ServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	// ServiceAccountCAPath is the path to the in-cluster CA certificate
-	ServiceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
+	// ServiceAccountCAPath is the standard Kubernetes in-cluster CA certificate path
+	ServiceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	// ServiceAccountServiceCAPath is the OpenShift service CA certificate path
+	ServiceAccountServiceCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
 )
 
 // Client is a Prometheus API client
@@ -74,25 +74,8 @@ func NewClient(configProvider api.ExtendedConfigProvider, restConfig *rest.Confi
 		return nil, fmt.Errorf("invalid prometheus configuration")
 	}
 
-	// Get bearer token based on auth mode
-	var bearerToken string
-	switch promConfig.AuthMode {
-	case AuthModeKubeconfig:
-		if restConfig != nil {
-			bearerToken = restConfig.BearerToken
-		}
-	case AuthModeServiceAccount:
-		tokenBytes, err := os.ReadFile(ServiceAccountTokenPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read service account token: %w", err)
-		}
-		bearerToken = string(tokenBytes)
-	case AuthModeNone:
-		// No authentication
-	}
-
-	// Create HTTP transport with TLS config
-	transport, err := createTransport(promConfig, bearerToken)
+	// Create HTTP transport using the core auth + TLS chain when possible
+	transport, err := createTransport(promConfig, restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport: %w", err)
 	}
@@ -112,68 +95,75 @@ func NewClient(configProvider api.ExtendedConfigProvider, restConfig *rest.Confi
 	}, nil
 }
 
-func createTransport(cfg *Config, bearerToken string) (http.RoundTripper, error) {
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: cfg.Insecure,
+func createTransport(cfg *Config, restConfig *rest.Config) (http.RoundTripper, error) {
+	switch cfg.AuthMode {
+	case AuthModeKubeconfig:
+		if restConfig == nil {
+			return nil, errors.New("rest config is required for kubeconfig auth_mode")
+		}
+		base := rest.CopyConfig(restConfig)
+		base.WrapTransport = nil
+		tlsCfg, err := applyTLSOverrides(base.TLSClientConfig, cfg)
+		if err != nil {
+			return nil, err
+		}
+		base.TLSClientConfig = tlsCfg
+		return rest.TransportFor(base)
+	case AuthModeServiceAccount:
+		tokenBytes, err := os.ReadFile(ServiceAccountTokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read service account token: %w", err)
+		}
+		base := &rest.Config{
+			BearerToken: strings.TrimSpace(string(tokenBytes)),
+		}
+		tlsCfg, err := applyTLSOverrides(base.TLSClientConfig, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if tlsCfg.CAFile == "" && len(tlsCfg.CAData) == 0 && !tlsCfg.Insecure {
+			if caData, err := readServiceAccountCA(); err == nil {
+				tlsCfg.CAData = caData
+			}
+		}
+		base.TLSClientConfig = tlsCfg
+		return rest.TransportFor(base)
+	case AuthModeNone:
+		base := &rest.Config{}
+		tlsCfg, err := applyTLSOverrides(base.TLSClientConfig, cfg)
+		if err != nil {
+			return nil, err
+		}
+		base.TLSClientConfig = tlsCfg
+		return rest.TransportFor(base)
+	default:
+		return nil, fmt.Errorf("unsupported auth_mode: %s", cfg.AuthMode)
 	}
+}
 
-	// Load CA certificate if specified
+func applyTLSOverrides(base rest.TLSClientConfig, cfg *Config) (rest.TLSClientConfig, error) {
+	if cfg.Insecure {
+		base.Insecure = true
+	}
 	if ca := strings.TrimSpace(cfg.CertificateAuthority); ca != "" {
 		caPEM, err := os.ReadFile(ca)
 		if err != nil {
-			klog.Warningf("failed to read CA certificate from %s: %v; proceeding without custom CA", ca, err)
-		} else {
-			certPool, err := x509.SystemCertPool()
-			if err != nil || certPool == nil {
-				certPool = x509.NewCertPool()
-			}
-			if ok := certPool.AppendCertsFromPEM(caPEM); ok {
-				tlsConfig.RootCAs = certPool
-			} else {
-				klog.Warningf("failed to append CA certificate; proceeding without custom CA")
-			}
+			return rest.TLSClientConfig{}, fmt.Errorf("failed to read certificate_authority: %w", err)
 		}
-	} else if cfg.AuthMode == AuthModeServiceAccount && !cfg.Insecure {
-		// Try to load service account CA for in-cluster
-		if caPEM, err := os.ReadFile(ServiceAccountCAPath); err == nil {
-			certPool, _ := x509.SystemCertPool()
-			if certPool == nil {
-				certPool = x509.NewCertPool()
-			}
-			certPool.AppendCertsFromPEM(caPEM)
-			tlsConfig.RootCAs = certPool
-		}
+		base.CAData = caPEM
+		base.CAFile = ""
 	}
-
-	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
-	}
-
-	// Wrap transport with bearer token authentication if token is provided
-	if bearerToken != "" {
-		return &bearerAuthTransport{
-			base:  transport,
-			token: bearerToken,
-		}, nil
-	}
-
-	return transport, nil
+	return base, nil
 }
 
-type bearerAuthTransport struct {
-	base  http.RoundTripper
-	token string
-}
-
-func (t *bearerAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
-	token := strings.TrimSpace(t.token)
-	if !strings.HasPrefix(token, "Bearer ") {
-		req.Header.Set("Authorization", "Bearer "+token)
-	} else {
-		req.Header.Set("Authorization", token)
+func readServiceAccountCA() ([]byte, error) {
+	if caPEM, err := os.ReadFile(ServiceAccountCAPath); err == nil {
+		return caPEM, nil
 	}
-	return t.base.RoundTrip(req)
+	if caPEM, err := os.ReadFile(ServiceAccountServiceCAPath); err == nil {
+		return caPEM, nil
+	}
+	return nil, fmt.Errorf("service account CA not found")
 }
 
 // ListMetrics returns a list of all available metric names in Prometheus
